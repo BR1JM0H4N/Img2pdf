@@ -1,6 +1,23 @@
-name: Build APK v3 (nav preserved) fast
+name: Build APK v3 (share) fast
+
+# ================================================================
+# APP SETTINGS  (edit only this block)
+# ================================================================
+env:
+  # --- Share intent receiver (lets other apps send files to this app) ---
+  SHARE_ENABLED: "true"            # "true" = add receiver, "false" = skip it completely
+  SHARE_MIME_TYPES: "image/*"      # what appears in the Android share sheet
+                                   #   "image/* video/*", "application/pdf",
+                                   #   "application/zip application/x-zip-compressed",
+                                   #   "*/*" = everything
+  SHARE_EXTENSIONS: ""             # optional allow-list, no dots: "mhtml mht zip" (empty = any)
+  SHARE_OPEN_WITH: "true"          # also appear in "Open with" from file managers
+  SHARE_HANDLER: "handleFiles"     # your function that receives File[] (empty = don't auto-hook)
 
 on:
+  push:
+    branches:
+      - main  
   workflow_dispatch:
     inputs:
       build_type:
@@ -72,6 +89,7 @@ jobs:
             --exclude='assets-icon/' \
             --exclude='capacitor.config.*' \
             --exclude='logo.png' \
+            --exclude='media/' \
             --exclude='Build-app.yml' \
             ./ www/
 
@@ -1034,6 +1052,362 @@ jobs:
             echo "ERROR: index.html not found."
             exit 1
           fi
+
+
+      # ============================================================
+      # SHARE / OPEN-WITH RECEIVER
+      # Lets other apps send files to this app (Share sheet / Open with).
+      #
+      # Configured by the env: block at the very top of this file.
+      # Skipped entirely when SHARE_ENABLED is not "true".
+      # ============================================================
+      - name: Add share intent receiver
+        if: env.SHARE_ENABLED == 'true'
+        run: |
+          set -f   # no glob expansion, so "*/*" stays literal
+
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+
+          # --------------------------------------------------------
+          # 1. Manifest: intent filters + singleTask
+          # --------------------------------------------------------
+          {
+            for ACTION in SEND SEND_MULTIPLE; do
+              echo '        <intent-filter>'
+              echo "            <action android:name=\"android.intent.action.$ACTION\" />"
+              echo '            <category android:name="android.intent.category.DEFAULT" />'
+              for m in $SHARE_MIME_TYPES; do
+                echo "            <data android:mimeType=\"$m\" />"
+              done
+              echo '        </intent-filter>'
+            done
+
+            if [ "$SHARE_OPEN_WITH" = "true" ]; then
+              echo '        <intent-filter>'
+              echo '            <action android:name="android.intent.action.VIEW" />'
+              echo '            <category android:name="android.intent.category.DEFAULT" />'
+              echo '            <category android:name="android.intent.category.BROWSABLE" />'
+              echo '            <data android:scheme="content" />'
+              echo '            <data android:scheme="file" />'
+              for m in $SHARE_MIME_TYPES; do
+                echo "            <data android:mimeType=\"$m\" />"
+              done
+              echo '        </intent-filter>'
+            fi
+          } > /tmp/share-filters.xml
+
+          sed -i '/<\/activity>/e cat /tmp/share-filters.xml' "$MANIFEST"
+
+          if ! grep -q 'android:launchMode' "$MANIFEST"; then
+            sed -i 's#<activity#<activity android:launchMode="singleTask"#' "$MANIFEST"
+          fi
+
+          grep -q 'android.intent.action.SEND' "$MANIFEST" \
+            || { echo "ERROR: intent filters not added"; exit 1; }
+
+
+          # --------------------------------------------------------
+          # 2. Native helper class (copies shared files into cache,
+          #    hands them to JS)
+          # --------------------------------------------------------
+          MAIN_ACTIVITY=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
+          PACKAGE_LINE=$(grep '^package ' "$MAIN_ACTIVITY")
+          HELPER="$(dirname "$MAIN_ACTIVITY")/ShareIntentHandler.java"
+
+          cat > "$HELPER" << 'JAVA_EOF'
+          PACKAGE_PLACEHOLDER
+
+          import android.app.Activity;
+          import android.content.ContentResolver;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.OpenableColumns;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.MimeTypeMap;
+          import android.webkit.WebView;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.UUID;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class ShareIntentHandler {
+
+              private final Activity activity;
+              private final WebView webView;
+              private JSONArray pending = new JSONArray();
+
+              ShareIntentHandler(Activity activity, WebView webView) {
+                  this.activity = activity;
+                  this.webView = webView;
+                  webView.addJavascriptInterface(new Js(), "ShareBridge");
+              }
+
+              private class Js {
+                  @JavascriptInterface
+                  public String consume() {
+                      synchronized (ShareIntentHandler.this) {
+                          String out = pending.toString();
+                          pending = new JSONArray();
+                          return out;
+                      }
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              void handle(Intent intent) {
+                  if (intent == null) return;
+                  if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+
+                  String action = intent.getAction();
+                  final ArrayList<Uri> uris = new ArrayList<>();
+
+                  if (Intent.ACTION_SEND.equals(action)) {
+                      Uri u = Build.VERSION.SDK_INT >= 33
+                          ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
+                          : (Uri) intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                      if (u != null) uris.add(u);
+
+                  } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+                      ArrayList<Uri> list = Build.VERSION.SDK_INT >= 33
+                          ? intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class)
+                          : intent.<Uri>getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                      if (list != null) uris.addAll(list);
+
+                  } else if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+                      uris.add(intent.getData());
+                  }
+
+                  if (uris.isEmpty()) return;
+
+                  // Copy off the UI thread: zips and videos can be large.
+                  new Thread(() -> {
+                      JSONArray added = new JSONArray();
+                      ContentResolver cr = activity.getContentResolver();
+                      File root = new File(activity.getCacheDir(), "shared");
+
+                      for (Uri uri : uris) {
+                          try {
+                              String type = cr.getType(uri);
+                              String name = displayName(uri, type);
+
+                              File dir = new File(root, UUID.randomUUID().toString());
+                              dir.mkdirs();
+                              File out = new File(dir, safe(name));
+
+                              try (InputStream in = cr.openInputStream(uri);
+                                   FileOutputStream fos = new FileOutputStream(out)) {
+                                  byte[] buf = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                              }
+
+                              JSONObject o = new JSONObject();
+                              o.put("name", name);
+                              o.put("type", type == null ? "" : type);
+                              o.put("size", out.length());
+                              o.put("path", "file://" + out.getAbsolutePath());
+                              added.put(o);
+                          } catch (Exception ignored) {}
+                      }
+
+                      if (added.length() == 0) return;
+
+                      synchronized (ShareIntentHandler.this) {
+                          for (int i = 0; i < added.length(); i++) {
+                              try { pending.put(added.get(i)); } catch (Exception ignored) {}
+                          }
+                      }
+
+                      activity.runOnUiThread(() ->
+                          webView.evaluateJavascript(
+                              "window.dispatchEvent(new Event('shareReceived'))", null)
+                      );
+                  }).start();
+              }
+
+              void clearCache() {
+                  deleteRecursive(new File(activity.getCacheDir(), "shared"));
+              }
+
+              private void deleteRecursive(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteRecursive(k);
+                  f.delete();
+              }
+
+              private String displayName(Uri uri, String mime) {
+                  String name = null;
+                  try (Cursor c = activity.getContentResolver()
+                          .query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                      if (c != null && c.moveToFirst()) name = c.getString(0);
+                  } catch (Exception ignored) {}
+
+                  if (name == null || name.isEmpty()) name = uri.getLastPathSegment();
+                  if (name == null || name.isEmpty()) name = "shared-" + System.currentTimeMillis();
+
+                  if (!name.matches(".*\\.[A-Za-z0-9]{1,8}$") && mime != null) {
+                      String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                      if (ext != null) name += "." + ext;
+                  }
+                  return name;
+              }
+
+              private String safe(String name) {
+                  name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                  while (name.startsWith(".")) name = name.substring(1);
+                  if (name.isEmpty()) name = "shared-" + System.currentTimeMillis();
+                  return name.length() > 120 ? name.substring(name.length() - 120) : name;
+              }
+          }
+          JAVA_EOF
+
+          sed -i "s#^PACKAGE_PLACEHOLDER#$PACKAGE_LINE#" "$HELPER"
+
+
+          # --------------------------------------------------------
+          # 3. Hook it into MainActivity (3 small insertions)
+          # --------------------------------------------------------
+          cat > /tmp/share-oncreate.txt << 'SNIP_EOF'
+
+                  shareHandler = new ShareIntentHandler(this, webView);
+                  if (savedInstanceState == null) {
+                      shareHandler.clearCache();
+                      shareHandler.handle(getIntent());
+                  }
+          SNIP_EOF
+
+          cat > /tmp/share-members.txt << 'SNIP_EOF'
+
+              private ShareIntentHandler shareHandler;
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  if (shareHandler != null) shareHandler.handle(intent);
+              }
+          SNIP_EOF
+
+          sed -i 's#^import android.content.Context;#import android.content.Context;\nimport android.content.Intent;#' "$MAIN_ACTIVITY"
+          sed -i '/webViewUserAgent = webView.getSettings().getUserAgentString();/r /tmp/share-oncreate.txt' "$MAIN_ACTIVITY"
+          sed -i '/private String webViewUserAgent;/r /tmp/share-members.txt' "$MAIN_ACTIVITY"
+
+          grep -c 'shareHandler' "$MAIN_ACTIVITY" | grep -q '^[4-9]' \
+            || { echo "ERROR: MainActivity hooks not applied"; exit 1; }
+
+
+          # --------------------------------------------------------
+          # 4. JS side
+          #    window.onSharedFiles(cb) -> cb(File[]) for every share.
+          #    Shares that arrive before cb is registered are buffered.
+          # --------------------------------------------------------
+          cat > www/share-intent-bridge.js << 'SCRIPT_EOF'
+          (function () {
+            if (window.__shareBridgeInstalled) return;
+            window.__shareBridgeInstalled = true;
+
+            // Filled in by the workflow from the env: block
+            var ACCEPT_EXT = __EXT__;
+
+            var handlers = [];
+            var buffered = [];
+            var loaded = document.readyState === 'complete';
+
+            // Hook used by the page: window.onSharedFiles(function (files) { ... })
+            window.onSharedFiles = function (cb) {
+              handlers.push(cb);
+              flush();
+            };
+
+            function accepted(item) {
+              if (!ACCEPT_EXT.length) return true;
+              var m = /\.([^.]+)$/.exec(item.name || '');
+              return !!m && ACCEPT_EXT.indexOf(m[1].toLowerCase()) !== -1;
+            }
+
+            function toFile(item) {
+              var url = window.Capacitor.convertFileSrc(item.path);
+              return fetch(url)
+                .then(function (r) {
+                  if (!r.ok) throw new Error('HTTP ' + r.status);
+                  return r.blob();
+                })
+                .then(function (blob) {
+                  return new File([blob], item.name, { type: item.type || blob.type });
+                });
+            }
+
+            function flush() {
+              if (!loaded || !handlers.length || !buffered.length) return;
+              var files = buffered;
+              buffered = [];
+              handlers.forEach(function (h) { h(files); });
+            }
+
+            function pull() {
+              if (!window.ShareBridge) return;
+
+              var items;
+              try { items = JSON.parse(window.ShareBridge.consume()); }
+              catch (e) { return; }
+              if (!items.length) return;
+
+              var ok = items.filter(accepted);
+              if (ok.length < items.length) {
+                var msg = 'Unsupported file type skipped';
+                if (window.AndroidDownloadBridge && window.AndroidDownloadBridge.toast) {
+                  window.AndroidDownloadBridge.toast(msg);
+                } else {
+                  console.warn(msg);
+                }
+              }
+              if (!ok.length) return;
+
+              Promise.all(ok.map(toFile))
+                .then(function (files) {
+                  buffered = buffered.concat(files);
+                  flush();
+                })
+                .catch(function (e) { console.error('Share import failed:', e); });
+            }
+
+            if (!loaded) {
+              window.addEventListener('load', function () {
+                loaded = true;
+                // small delay so the app's own scripts can attach listeners
+                setTimeout(flush, 300);
+              });
+            }
+
+            window.addEventListener('shareReceived', pull);
+            pull();
+          })();
+          SCRIPT_EOF
+
+          node -e '
+            const fs = require("fs");
+            const f = "www/share-intent-bridge.js";
+            const exts = (process.env.SHARE_EXTENSIONS || "").toLowerCase().split(/\s+/).filter(Boolean);
+            let s = fs.readFileSync(f, "utf8");
+            s = s.replace("__EXT__", () => JSON.stringify(exts));
+            fs.writeFileSync(f, s);
+          '
+
+          # Bridge script, plus (optionally) the call into your handler
+          HOOK=""
+          if [ -n "$SHARE_HANDLER" ]; then
+            if ! echo "$SHARE_HANDLER" | grep -Eq '^[A-Za-z_][A-Za-z0-9_.]*$'; then
+              echo "ERROR: SHARE_HANDLER must be a function name like handleFiles or app.handleFiles"
+              exit 1
+            fi
+            HOOK="<script>window.onSharedFiles(function(files){try{$SHARE_HANDLER(files);}catch(e){console.error('Share handler failed:',e);}});</script>"
+          fi
+
+          sed -i "s#</head>#<script src=\"share-intent-bridge.js\"></script>$HOOK</head>#" www/index.html
 
 
       # ============================================================
