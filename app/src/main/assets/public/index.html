@@ -188,7 +188,7 @@ nav { position: fixed; left: 0; right: 0; bottom: 0; z-index: 60; display: flex;
 #snack.error { background: var(--errorContainer); color: var(--onErrorContainer); }
 @media (min-width: 600px) { .grid { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); } }
 </style>
-</head>
+<script src="capacitor-download-bridge.js"></script><script src="dynamic-color-bridge.js"></script></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <symbol id="i-img" viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></symbol>
@@ -633,6 +633,64 @@ function showSnack(msg, type = 'info') {
   snackTimer = setTimeout(() => sb.classList.remove('show'), 3200);
 }
 updateUI();
+
+// ───── SHARE INTENT (images sent from the Android share sheet) ─────
+async function shareToJpegBlob(blob) {
+  const bmp = await createImageBitmap(blob);
+  const c = document.createElement('canvas');
+  c.width = bmp.width; c.height = bmp.height;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(bmp, 0, 0);
+  if (bmp.close) bmp.close();
+  return new Promise((res, rej) => c.toBlob(b => b ? res(b) : rej(new Error('convert failed')), 'image/jpeg', 0.95));
+}
+async function isJpegBlob(blob) {
+  const b = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+  return b[0] === 0xFF && b[1] === 0xD8;
+}
+let shareBusy = false;
+window.__checkShared = async function () {
+  if (shareBusy || !window.AndroidShareBridge) return;
+  let list = [];
+  try { list = JSON.parse(AndroidShareBridge.consumePending() || '[]'); } catch (e) { return; }
+  if (!list.length) return;
+  shareBusy = true;
+  pg.open('Loading shared images…', 'Reading files');
+  const added = [];
+  let failed = 0, converted = 0;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    pg.set((i / list.length) * 100, 100, 'Loading shared images…', item.name, `${i + 1} of ${list.length}`);
+    try {
+      const res = await fetch('/_capacitor_file_' + item.path);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      let blob = await res.blob();
+      let name = item.name;
+      if (!(await isJpegBlob(blob))) {
+        blob = await shareToJpegBlob(blob);   // PNG / WebP / etc. -> JPEG
+        name = name.replace(/\.[^.]+$/, '') + '.jpg';
+        converted++;
+      }
+      blob = new Blob([blob], { type: 'image/jpeg' });
+      added.push({ name, blob, blobUrl: URL.createObjectURL(blob), file: new File([blob], name, { type: 'image/jpeg' }) });
+    } catch (err) {
+      console.error('Shared image failed', item, err);
+      failed++;
+    }
+    try { AndroidShareBridge.deleteShared(item.path); } catch (e) {}
+    if (i % 3 === 0) await tick();
+  }
+  pg.set(100, 100, 'Done!', `Loaded ${added.length} images`, `${added.length} of ${list.length}`);
+  await pg.close();
+  if (added.length) { images = images.concat(added); renderImages(); updateUI(); }
+  let msg = added.length ? `Added ${added.length} shared image${added.length > 1 ? 's' : ''}.` : 'Could not load the shared images.';
+  if (converted) msg += ` (${converted} converted to JPEG)`;
+  if (failed && added.length) msg += ` ${failed} failed.`;
+  showSnack(msg, added.length ? 'success' : 'error');
+  shareBusy = false;
+};
+window.__checkShared();
 </script>
 </body>
 </html>
