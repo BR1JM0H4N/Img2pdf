@@ -38,6 +38,25 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      # ============================================================
+      # CAPACITOR NATIVE PACKAGES
+      # capacitor.settings.gradle looks for ../node_modules/@capacitor/*
+      # (one level ABOVE the repo root). They are not in git, so install
+      # them there before Gradle runs.
+      # ============================================================
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Capacitor packages
+        run: |
+          cp app/src/main/assets/public/package.json ../package.json
+          cp app/src/main/assets/public/package-lock.json ../package-lock.json
+          cd ..
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund || npm install --omit=dev --ignore-scripts --no-audit --no-fund
+          ls node_modules/@capacitor
+
       - name: Set up Gradle (cache)
         uses: gradle/actions/setup-gradle@v4
         with:
