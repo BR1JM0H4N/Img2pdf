@@ -46,7 +46,7 @@ jobs:
 
       - name: Gradle tuning
         run: |
-          cat >> android/gradle.properties <<'EOF'
+          cat >> /gradle.properties <<'EOF'
           org.gradle.caching=true
           org.gradle.parallel=true
           org.gradle.jvmargs=-Xmx3g -XX:+UseParallelGC
