@@ -28,7 +28,6 @@ jobs:
       # ============================================================
       - name: Checkout repository
         uses: actions/checkout@v4
-        
 
       # ============================================================
       # JAVA 21
@@ -44,36 +43,35 @@ jobs:
         with:
           cache-read-only: ${{ github.ref_name != github.event.repository.default_branch }}
 
+      # ============================================================
+      # GRADLE TUNING (project is at repo root)
+      # ============================================================
       - name: Gradle tuning
         run: |
-          cat >> /gradle.properties <<'EOF'
+          cat >> gradle.properties <<'PROPS'
+
           org.gradle.caching=true
           org.gradle.parallel=true
           org.gradle.jvmargs=-Xmx3g -XX:+UseParallelGC
-          EOF
-
+          PROPS
 
       # ============================================================
       # BUILD DEBUG APK
       # ============================================================
       - name: Build debug APK
         if: ${{ inputs.build_type == 'debug' }}
-        working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
-
 
       # ============================================================
       # BUILD RELEASE APK
       # ============================================================
       - name: Build release APK
         if: ${{ inputs.build_type == 'release' }}
-        working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease -x lintVitalRelease
-
 
       # ============================================================
       # UPLOAD APK
@@ -82,10 +80,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-${{ inputs.build_type }}
-
           path: |
-            android/app/build/outputs/apk/debug/app-debug.apk
-            android/app/build/outputs/apk/release/app-release-unsigned.apk
-
-          if-no-files-found: ignore
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
           retention-days: 3
